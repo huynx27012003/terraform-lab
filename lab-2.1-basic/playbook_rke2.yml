@@ -1,0 +1,294 @@
+---
+# Install RKE2: 1 server (master) + 1 agent (worker)
+# Requirements: SG opens 22 (SSH), 9345 (agent->server), 6443 (API), other K8s ports as needed.
+# Use a shared rke2_token (set in inventory or --extra-vars). Uses INSTALL_RKE2_METHOD=tar for Amazon Linux 2023.
+
+- name: Install RKE2 server (master)
+  hosts: rke2_server
+  become: true
+  vars:
+    rke2_channel: v1.28
+  tasks:
+    - name: Enable br_netfilter module
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/rke2.conf
+        content: "br_netfilter\n"
+
+    - name: Set sysctl for bridge and ip_forward
+      ansible.builtin.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_set: true
+        state: present
+        reload: true
+      loop:
+        - { name: "net.bridge.bridge-nf-call-iptables", value: "1" }
+        - { name: "net.ipv4.ip_forward", value: "1" }
+
+    - name: Install dependencies
+      ansible.builtin.dnf:
+        name:
+          - tar
+          - iptables
+          - xz
+          - iproute
+          - conntrack-tools
+          - ethtool
+          - ipset
+          - socat
+        state: present
+        update_cache: true
+
+    - name: Install RKE2 server
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.rke2.io | sh -
+      args:
+        creates: /etc/systemd/system/rke2-server.service
+      environment:
+        INSTALL_RKE2_CHANNEL: "{{ rke2_channel }}"
+        INSTALL_RKE2_TYPE: server
+        INSTALL_RKE2_METHOD: tar
+      register: rke2_server_install
+      failed_when: rke2_server_install.rc != 0
+
+    - name: Show RKE2 server install output (for debugging)
+      ansible.builtin.debug:
+        var: rke2_server_install.stderr
+      when: rke2_server_install.rc != 0
+
+    - name: Create RKE2 server config
+      ansible.builtin.file:
+        path: /etc/rancher/rke2
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write RKE2 server config
+      ansible.builtin.copy:
+        dest: /etc/rancher/rke2/config.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          token: "{{ rke2_token }}"
+          write-kubeconfig-mode: "0644"
+          node-name: "{{ inventory_hostname }}"
+          tls-san:
+            - "{{ ansible_host | default(inventory_hostname) }}"
+
+    - name: Start RKE2 server
+      ansible.builtin.systemd:
+        name: rke2-server
+        enabled: true
+        state: started
+
+    - name: Wait for API port 6443 to listen (local)
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 6443
+        delay: 5
+        timeout: 600
+      register: wait_api
+      failed_when: false
+
+    - name: Check rke2-server service status
+      ansible.builtin.command: systemctl status rke2-server
+      register: rke2_server_status
+      changed_when: false
+
+    - name: Tail rke2-server logs
+      ansible.builtin.command: journalctl -u rke2-server -n 120 --no-pager
+      register: rke2_server_logs
+      changed_when: false
+
+    - name: Fail if API port not listening
+      ansible.builtin.fail:
+        msg: >
+          RKE2 API not up on 6443 after {{ wait_api.elapsed }}s.
+          Service status: {{ rke2_server_status.stdout }}
+          Logs: {{ rke2_server_logs.stdout }}
+      when: wait_api.failed or wait_api.elapsed is defined and wait_api.elapsed >= 600
+
+- name: Install RKE2 agent (worker)
+  hosts: rke2_agent
+  become: true
+  vars:
+    rke2_channel: v1.28
+    rke2_server_host: "{{ hostvars[groups['rke2_server'][0]].ansible_host | default(groups['rke2_server'][0]) }}"
+    rke2_server_url: "https://{{ rke2_server_host }}:9345"
+  tasks:
+    - name: Enable br_netfilter module
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/rke2.conf
+        content: "br_netfilter\n"
+
+    - name: Set sysctl for bridge and ip_forward
+      ansible.builtin.sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_set: true
+        state: present
+        reload: true
+      loop:
+        - { name: "net.bridge.bridge-nf-call-iptables", value: "1" }
+        - { name: "net.ipv4.ip_forward", value: "1" }
+
+    - name: Install dependencies
+      ansible.builtin.dnf:
+        name:
+          - tar
+          - iptables
+          - xz
+          - iproute
+          - conntrack-tools
+          - ethtool
+          - ipset
+          - socat
+        state: present
+        update_cache: true
+
+    - name: Install RKE2 agent
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.rke2.io | sh -
+      args:
+        creates: /etc/systemd/system/rke2-agent.service
+      environment:
+        INSTALL_RKE2_CHANNEL: "{{ rke2_channel }}"
+        INSTALL_RKE2_TYPE: agent
+        INSTALL_RKE2_METHOD: tar
+      register: rke2_agent_install
+      failed_when: rke2_agent_install.rc != 0
+
+    - name: Show RKE2 agent install output (for debugging)
+      ansible.builtin.debug:
+        var: rke2_agent_install.stderr
+      when: rke2_agent_install.rc != 0
+
+    - name: Create RKE2 agent config
+      ansible.builtin.file:
+        path: /etc/rancher/rke2
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write RKE2 agent config
+      ansible.builtin.copy:
+        dest: /etc/rancher/rke2/config.yaml
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server: "{{ rke2_server_url }}"
+          token: "{{ rke2_token }}"
+          node-name: "{{ inventory_hostname }}"
+
+    - name: Start RKE2 agent
+      ansible.builtin.systemd:
+        name: rke2-agent
+        enabled: true
+        state: started
+
+- name: Install Rancher on master
+  hosts: rke2_server
+  become: true
+  vars:
+    rancher_hostname: "rancher.{{ ansible_host | replace('.', '-') }}.nip.io"
+    helm_version: "v3.14.4"
+    cert_manager_version: "v1.19.2"
+  environment:
+    KUBECONFIG: /etc/rancher/rke2/rke2.yaml
+    PATH: "/usr/local/bin:/var/lib/rancher/rke2/bin:/usr/bin:/bin"
+  tasks:
+    - name: Ensure helm is installed
+      ansible.builtin.unarchive:
+        src: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+        dest: /tmp
+        remote_src: true
+        creates: /usr/local/bin/helm
+
+    - name: Move helm binary
+      ansible.builtin.copy:
+        src: /tmp/linux-amd64/helm
+        dest: /usr/local/bin/helm
+        remote_src: true
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Add helm repo cert-manager
+      ansible.builtin.command: helm repo add jetstack https://charts.jetstack.io
+      changed_when: "'\"has been added\"' in repo_add.stdout or ' \" has been added' in repo_add.stderr"
+      register: repo_add
+
+    - name: Add helm repo rancher-latest
+      ansible.builtin.command: helm repo add rancher-latest https://releases.rancher.com/server-charts/latest
+      changed_when: "'\"has been added\"' in repo_add_r.stdout or ' \" has been added' in repo_add_r.stderr"
+      register: repo_add_r
+
+    - name: Helm repo update
+      ansible.builtin.command: helm repo update
+      changed_when: false
+
+    - name: Check existing cert-manager release
+      ansible.builtin.command: helm status cert-manager -n cert-manager
+      register: cm_status
+      failed_when: false
+      changed_when: false
+
+    - name: Cleanup stuck cert-manager release
+      ansible.builtin.command: helm uninstall cert-manager -n cert-manager
+      when: cm_status.rc == 0 and ('deployed' not in cm_status.stdout | lower)
+      register: cm_uninstall
+      failed_when: false
+      changed_when: "'uninstalled' in cm_uninstall.stderr or 'uninstalled' in cm_uninstall.stdout"
+
+    - name: Delete cert-manager namespace if present
+      ansible.builtin.command: kubectl delete ns cert-manager --wait=false
+      when: cm_status.rc == 0 and ('deployed' not in cm_status.stdout | lower)
+      failed_when: false
+      changed_when: false
+
+    - name: Delete cert-manager validating webhook if present
+      ansible.builtin.command: kubectl delete validatingwebhookconfiguration cert-manager-webhook
+      when: cm_status.rc == 0 and ('deployed' not in cm_status.stdout | lower)
+      failed_when: false
+      changed_when: false
+
+    - name: Install cert-manager
+      ansible.builtin.command: >
+        helm upgrade --install cert-manager jetstack/cert-manager
+        --namespace cert-manager --create-namespace
+        --set installCRDs=true
+        --version {{ cert_manager_version }}
+        --wait --timeout 10m
+      changed_when: "'deployed' in cm_install.stdout or 'upgraded' in cm_install.stdout"
+      register: cm_install
+      retries: 3
+      delay: 20
+      until: cm_install.rc == 0
+      when: cm_status.rc != 0 or ('deployed' not in cm_status.stdout | lower)
+
+    - name: Install Rancher
+      ansible.builtin.command: >
+        helm upgrade --install rancher rancher-latest/rancher
+        --namespace cattle-system --create-namespace
+        --set hostname={{ rancher_hostname }}
+        --set bootstrapPassword='huynx@123456'
+        --set replicas=1
+        --set ingress.enabled=false
+        --set service.type=NodePort
+        --set service.nodePorts.https=8686
+        --wait --timeout 10m
+      register: rancher_install
+      changed_when: "'deployed' in rancher_install.stdout or 'upgraded' in rancher_install.stdout"
+      retries: 3
+      delay: 20
+      until: rancher_install.rc == 0
+
+    - name: Show rancher hostname
+      ansible.builtin.debug:
+        msg: "Rancher UI: https://{{ ansible_host }}:8686 (user: admin / pass: huynx@123456)"
